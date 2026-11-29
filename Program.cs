@@ -103,6 +103,17 @@ public static class Program
         if (existing != null && !string.IsNullOrEmpty(existing.MachineId) && !opts.ContainsKey("force"))
             throw new DaemonException($"This node is already enrolled as {existing.MachineId} with {existing.Server}. Run `leave` first or pass --force.");
 
+        await Enroll(server, token, pin);
+
+        if (!opts.ContainsKey("no-service") && Paths.IsRoot && Cmd.Has("systemctl"))
+            return ServiceInstaller.Install();
+        Log.Info("Start it with: controlcenter-daemon run");
+        return 0;
+    }
+
+    /// <summary>Trades a join token for a node identity; writes the key and config only on success.</summary>
+    private static async Task<DaemonConfig> Enroll(string server, string token, string pin)
+    {
         // A fresh key per enrollment: re-joining never reuses an identity the panel may have revoked.
         // It is only written to disk once the panel accepted it, so a failed join keeps the old one.
         var key = Identity.CreateNew();
@@ -148,10 +159,41 @@ public static class Program
         ConfigStore.Save(cfg);
         Log.Ok($"Enrolled as '{result["name"]?.GetValue<string>()}' ({cfg.MachineId}). Config: {Paths.ConfigFile}");
 
-        if (!opts.ContainsKey("no-service") && Paths.IsRoot && Cmd.Has("systemctl"))
-            return ServiceInstaller.Install();
-        Log.Info("Start it with: controlcenter-daemon run");
-        return 0;
+        return cfg;
+    }
+
+    /// <summary>
+    /// Finds the panel running on this same machine. It offers itself through a 0600 file
+    /// (local-join.json in its data directory) that only root and the panel's user can read.
+    /// </summary>
+    private static IEnumerable<string> LocalJoinCandidates()
+    {
+        var env = Environment.GetEnvironmentVariable("CONTROLCENTER_DATA");
+        if (!string.IsNullOrEmpty(env)) yield return Path.Combine(env, "local-join.json");
+        yield return "/root/.controlcenter/local-join.json";
+        yield return "/var/lib/controlcenter/local-join.json";
+        string[] homes = [];
+        try { homes = Directory.GetDirectories("/home"); } catch { }
+        foreach (var h in homes) yield return Path.Combine(h, ".controlcenter", "local-join.json");
+    }
+
+    private static async Task<bool> TryLocalJoin()
+    {
+        foreach (var file in LocalJoinCandidates())
+        {
+            if (!File.Exists(file)) continue;
+            try
+            {
+                var j = JsonNode.Parse(await File.ReadAllTextAsync(file))!;
+                string url = j["url"]!.GetValue<string>();
+                if (!new Uri(url).IsLoopback) continue;
+                Log.Info($"Found the local panel ({file}), joining it automatically.");
+                await Enroll(url, j["token"]!.GetValue<string>(), Fingerprint.Normalize(j["fingerprint"]?.GetValue<string>()));
+                return true;
+            }
+            catch (Exception ex) { Log.Warn($"Automatic local join failed: {ex.Message}"); }
+        }
+        return false;
     }
 
     private static int Status()
@@ -183,8 +225,17 @@ public static class Program
         var key = Identity.LoadExisting();
         if (cfg == null || string.IsNullOrEmpty(cfg.MachineId) || key == null)
         {
-            Log.Error("This node isn't enrolled. Create a join command in the panel (Nodes → Add node) and run it here.");
-            return 1;
+            // Not enrolled: wait for a panel on this machine to offer itself, or for a manual `join`.
+            Log.Info("Not enrolled yet. Waiting for the local ControlCenter panel, or run `controlcenter-daemon join` with a command from a panel.");
+            while (true)
+            {
+                if (await TryLocalJoin()) break;
+                cfg = ConfigStore.Load();
+                if (cfg != null && !string.IsNullOrEmpty(cfg.MachineId) && Identity.LoadExisting() != null) break;
+                await Task.Delay(10_000);
+            }
+            cfg = ConfigStore.Load()!;
+            key = Identity.LoadExisting()!;
         }
 
         Telemetry.Register();
@@ -222,7 +273,13 @@ public static class Program
             catch (Exception ex)
             {
                 Log.Warn($"Connection failed: {ex.Message}");
-                if (ex.Message.Contains("revoked", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("unknown node", StringComparison.OrdinalIgnoreCase))
+                if (ex.Message.Contains("unknown node", StringComparison.OrdinalIgnoreCase) && new Uri(cfg.Server).IsLoopback && await TryLocalJoin())
+                {
+                    cfg = ConfigStore.Load()!;
+                    key = Identity.LoadExisting()!;
+                    backoff = 1;
+                }
+                else if (ex.Message.Contains("revoked", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("unknown node", StringComparison.OrdinalIgnoreCase))
                     backoff = 300;
             }
             if (cts.IsCancellationRequested) break;
