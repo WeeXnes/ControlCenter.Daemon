@@ -251,7 +251,7 @@ public static class Program
                     try { await tunnel.SendJson(new { t = "vms", d = await Libvirt.List() }); }
                     catch (DaemonException ex) { await tunnel.SendJson(new { t = "vms", d = new JsonArray(), e = ex.Message }); }
                 }
-                if (Environment.TickCount64 - lastHost >= 600_000)
+                if (Environment.TickCount64 - lastHost >= 60_000)
                 {
                     lastHost = Environment.TickCount64;
                     await tunnel.SendJson(new { t = "host", d = Telemetry.HostInfo() });

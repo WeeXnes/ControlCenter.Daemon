@@ -30,13 +30,16 @@ public sealed class DaemonException(string message) : Exception(message);
 public static class Cmd
 {
     private const int MaxOutput = 8 * 1024 * 1024;
-    private static readonly Dictionary<string, string?> WhichCache = new();
+    // Found paths are cached; misses expire after 30 s so newly installed tools
+    // (e.g. libvirt) are picked up without restarting the daemon.
+    private static readonly Dictionary<string, (string? path, long at)> WhichCache = new();
 
     public static string? Which(string name)
     {
         lock (WhichCache)
         {
-            if (WhichCache.TryGetValue(name, out var cached)) return cached;
+            if (WhichCache.TryGetValue(name, out var cached) && (cached.path != null || Environment.TickCount64 - cached.at < 30_000))
+                return cached.path;
             string? found = null;
             var path = Environment.GetEnvironmentVariable("PATH") ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
             foreach (var dir in path.Split(':').Concat(["/usr/sbin", "/usr/bin", "/sbin", "/bin"]))
@@ -45,7 +48,7 @@ public static class Cmd
                 var candidate = Path.Combine(dir, name);
                 if (File.Exists(candidate)) { found = candidate; break; }
             }
-            WhichCache[name] = found;
+            WhichCache[name] = (found, Environment.TickCount64);
             return found;
         }
     }
