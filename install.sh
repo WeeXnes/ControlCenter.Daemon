@@ -1,106 +1,44 @@
 #!/usr/bin/env bash
-set -e
+# Builds and installs controlcenter-daemon. Joining a panel is a separate step:
+#   sudo controlcenter-daemon join https://panel:4382 <token> --fingerprint <sha256>
+# Arguments after `--` are passed to `join`, e.g.:
+#   curl -fsSL …/install.sh | sudo bash -s -- https://panel:4382 ccj_xxx --fingerprint ABC…
+set -euo pipefail
 
-echo "=================================================="
-echo " ControlCenter Daemon Installer (Zero-Trust Agent)"
-echo "=================================================="
-
-if [ "$EUID" -ne 0 ]; then
-    echo "[-] Error: This script must be run as root (or with sudo) to install the systemd service."
-    exit 1
-fi
-
-SERVER_URL=""
-MACHINE_ID=""
-API_KEY=""
-CERT_PIN=""
-
-# Parse command line flags
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -s|--server)
-            SERVER_URL="$2"
-            shift 2
-            ;;
-        --id|--machine-id)
-            MACHINE_ID="$2"
-            shift 2
-            ;;
-        -k|--key|--token)
-            API_KEY="$2"
-            shift 2
-            ;;
-        --pin|--cert-fingerprint)
-            CERT_PIN="$2"
-            shift 2
-            ;;
-        *)
-            shift
-            ;;
-    esac
-done
-
-# If arguments not provided via CLI, prompt interactively
-if [ -z "$SERVER_URL" ]; then
-    read -p "Enter ControlCenter Server WebSocket URL (e.g. wss://controlcenter.vpn/ws/daemon): " SERVER_URL
-fi
-
-if [ -z "$MACHINE_ID" ]; then
-    read -p "Enter Machine ID (UUID from ControlCenter Web): " MACHINE_ID
-fi
-
-if [ -z "$API_KEY" ]; then
-    read -p "Enter Pre-Shared Token (optional, press enter for none): " API_KEY
-fi
-
-if [ -z "$CERT_PIN" ]; then
-    read -p "Enter SSL Certificate SHA-256 Pin (optional, press enter for Auto-Pin/TOFU): " CERT_PIN
-fi
-
-if ! command -v git &> /dev/null; then
-    echo "[-] Error: 'git' is required but not installed."
-    exit 1
-fi
-
-if ! command -v dotnet &> /dev/null; then
-    echo "[-] Error: '.NET SDK' is required to build the daemon but not installed."
-    echo "    Please install the .NET SDK to continue."
-    exit 1
-fi
-
-TMP_DIR="/tmp/ControlCenter.Daemon.Build"
+REPO="https://code.weexnes.dev/ControlCenter/ControlCenter.Daemon.git"
 INSTALL_DIR="/opt/controlcenter-daemon"
 
-echo "[+] Cloning repository..."
-rm -rf "$TMP_DIR"
-git clone https://code.weexnes.dev/ControlCenter/ControlCenter.Daemon.git "$TMP_DIR"
+if [ "$EUID" -ne 0 ]; then
+  echo "Run as root (sudo): the daemon manages VMs, services, packages and accounts." >&2
+  exit 1
+fi
+for bin in git dotnet; do
+  command -v "$bin" >/dev/null || { echo "Missing dependency: $bin (install git and the .NET 10 SDK)" >&2; exit 1; }
+done
 
-echo "[+] Building daemon..."
-cd "$TMP_DIR"
-dotnet publish ControlCenter.Daemon.csproj -c Release -o "$INSTALL_DIR"
-
-echo "[+] Installing background service..."
-cd "$INSTALL_DIR"
-
-# Make executable in case it lost permissions
-chmod +x ControlCenter.Daemon
-
-echo "[+] Adding to system PATH (/usr/local/bin/controlcenter-daemon)..."
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+echo "[+] Cloning $REPO"
+git clone --depth 1 "$REPO" "$TMP/src"
+echo "[+] Building"
+dotnet publish "$TMP/src/ControlCenter.Daemon.csproj" -c Release -o "$TMP/out" --nologo -v quiet
+install -d -m 0755 "$INSTALL_DIR"
+cp -a "$TMP/out/." "$INSTALL_DIR/"
+chmod 0755 "$INSTALL_DIR/ControlCenter.Daemon"
 ln -sf "$INSTALL_DIR/ControlCenter.Daemon" /usr/local/bin/controlcenter-daemon
 
-CMD_ARGS=("--install-service")
-if [ -n "$SERVER_URL" ]; then CMD_ARGS+=("--server" "$SERVER_URL"); fi
-if [ -n "$MACHINE_ID" ]; then CMD_ARGS+=("--id" "$MACHINE_ID"); fi
-if [ -n "$API_KEY" ]; then CMD_ARGS+=("--key" "$API_KEY"); fi
-if [ -n "$CERT_PIN" ]; then CMD_ARGS+=("--pin" "$CERT_PIN"); fi
+# Upgrades keep the enrollment and restart the running service.
+if systemctl is-enabled controlcenter-daemon >/dev/null 2>&1; then
+  systemctl restart controlcenter-daemon
+  echo "[+] Upgraded and restarted the running service."
+fi
 
-SUDO_USER="$SUDO_USER" ./ControlCenter.Daemon "${CMD_ARGS[@]}"
+if [ "$#" -ge 2 ]; then
+  exec /usr/local/bin/controlcenter-daemon join "$@"
+fi
 
-echo "[+] Cleaning up..."
-rm -rf "$TMP_DIR"
-
-echo "=================================================="
-echo " [+] Installation complete!"
-echo "     The daemon is now running in the background."
-echo "     View status with: systemctl status controlcenter-daemon"
-echo "=================================================="
+echo
+echo "Installed $(controlcenter-daemon version)."
+echo "Next: create a join command in the panel (Settings → Nodes → Add node) and run it here."
+echo "Optional tools the panel uses when present: libvirt (virsh, virt-install, osinfo-db-tools),"
+echo "qemu-img, smartmontools, lvm2, docker/podman, firewalld or ufw, wireguard-tools."

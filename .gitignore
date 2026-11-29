@@ -13,3 +13,8 @@ obj/
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# Local enrollment state from test runs; never commit keys
+.config/
+*.key
+publish/

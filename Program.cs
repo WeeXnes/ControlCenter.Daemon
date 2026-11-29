@@ -1,523 +1,319 @@
-using System;
-using System.Diagnostics;
-using System.IO;
-using System.Net.WebSockets;
-using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
-using System.Text;
+using System.Net.Http.Json;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
-using ControlCenter.Daemon.Services;
+using System.Text.Json.Nodes;
+using ControlCenter.Daemon.Core;
+using ControlCenter.Daemon.Modules;
+using ControlCenter.Daemon.Util;
 
-// Parse command line arguments
-string? cliServer = null;
-string? cliId = null;
-string? cliKey = null;
-string? cliPin = null;
+namespace ControlCenter.Daemon;
 
-for (int i = 0; i < args.Length; i++)
+public static class Program
 {
-    string arg = args[i];
-    string next = i + 1 < args.Length ? args[i + 1] : "";
+    public static async Task<int> Main(string[] args)
+    {
+        string cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "run";
+        var opts = ParseOptions(args.Skip(1).ToArray());
+        try
+        {
+            switch (cmd)
+            {
+                case "join":
+                    return await Join(args.Skip(1).Where(a => !a.StartsWith("--")).ToArray(), opts);
+                case "run":
+                    return await Run();
+                case "status":
+                    return Status();
+                case "leave":
+                    return Leave();
+                case "install-service":
+                    return ServiceInstaller.Install();
+                case "uninstall-service":
+                    return ServiceInstaller.Uninstall();
+                case "version":
+                case "--version":
+                    Console.WriteLine(Tunnel.Version);
+                    return 0;
+                case "help":
+                case "--help":
+                case "-h":
+                    PrintHelp();
+                    return 0;
+                default:
+                    Console.Error.WriteLine($"Unknown command '{args[0]}'.");
+                    PrintHelp();
+                    return 2;
+            }
+        }
+        catch (DaemonException ex)
+        {
+            Log.Error(ex.Message);
+            return 1;
+        }
+    }
 
-    if ((arg == "--address" || arg == "-a" || arg == "--server" || arg == "-s") && !string.IsNullOrEmpty(next))
+    private static Dictionary<string, string> ParseOptions(string[] args)
     {
-        cliServer = next;
-        i++;
+        var d = new Dictionary<string, string>();
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (!args[i].StartsWith("--")) continue;
+            var key = args[i][2..];
+            if (key.Contains('=')) { d[key[..key.IndexOf('=')]] = key[(key.IndexOf('=') + 1)..]; continue; }
+            if (i + 1 < args.Length && !args[i + 1].StartsWith("--")) d[key] = args[++i];
+            else d[key] = "true";
+        }
+        return d;
     }
-    else if ((arg == "--id" || arg == "--machine-id") && !string.IsNullOrEmpty(next))
-    {
-        cliId = next;
-        i++;
-    }
-    else if ((arg == "--key" || arg == "-k" || arg == "--token" || arg == "-t") && !string.IsNullOrEmpty(next))
-    {
-        cliKey = next;
-        i++;
-    }
-    else if ((arg == "--pin" || arg == "--cert-fingerprint") && !string.IsNullOrEmpty(next))
-    {
-        cliPin = next;
-        i++;
-    }
-    else if (i == 0 && (arg.StartsWith("http://") || arg.StartsWith("https://") || arg.StartsWith("ws://") || arg.StartsWith("wss://") || (arg.Contains(":") && !arg.StartsWith("-"))))
-    {
-        cliServer = arg;
-    }
-}
 
-// Check for explicit helper subcommands
-if (args.Length > 0)
-{
-    string firstArg = args[0].ToLowerInvariant();
+    private static void PrintHelp()
+    {
+        Console.WriteLine($"""
+            controlcenter-daemon {Tunnel.Version}
 
-    if (firstArg == "set-server" || firstArg == "setserver")
+            Usage:
+              controlcenter-daemon join <panel-url> <join-token> --fingerprint <sha256> [--no-service]
+                  Enroll this node with a one-time token from the panel (Nodes → Add node).
+              controlcenter-daemon run            Connect and serve (what the service runs).
+              controlcenter-daemon status         Show the enrollment.
+              controlcenter-daemon leave          Forget the enrollment and remove the service.
+              controlcenter-daemon install-service | uninstall-service
+              controlcenter-daemon version
+
+            The panel URL looks like https://10.0.0.2:4382. The fingerprint pins the panel's TLS
+            certificate; without one the certificate must be trusted by the system CA store.
+            """);
+    }
+
+    // ---------------- Enrollment ----------------
+
+    private static async Task<int> Join(string[] positional, Dictionary<string, string> opts)
     {
-        if (args.Length < 2 || string.IsNullOrWhiteSpace(args[1]))
+        if (positional.Length < 2) throw new DaemonException("Usage: controlcenter-daemon join <panel-url> <join-token> --fingerprint <sha256>");
+        if (!Paths.IsRoot) Log.Warn("Not running as root: VM, service, package and account management will not work.");
+        string server = positional[0].TrimEnd('/');
+        if (!server.StartsWith("http")) server = "https://" + server;
+        var uri = new Uri(server);
+        if (uri.Scheme != "https" && uri.Host is not ("localhost" or "127.0.0.1" or "::1"))
+            throw new DaemonException("The panel URL must use https://");
+        string token = positional[1].Trim();
+        string pin = Fingerprint.Normalize(opts.GetValueOrDefault("fingerprint"));
+        if (pin.Length > 0 && !Fingerprint.IsValid(pin)) throw new DaemonException("The fingerprint must be 64 hex characters (SHA-256)");
+
+        var existing = ConfigStore.Load();
+        if (existing != null && !string.IsNullOrEmpty(existing.MachineId) && !opts.ContainsKey("force"))
+            throw new DaemonException($"This node is already enrolled as {existing.MachineId} with {existing.Server}. Run `leave` first or pass --force.");
+
+        // A fresh key per enrollment: re-joining never reuses an identity the panel may have revoked.
+        // It is only written to disk once the panel accepted it, so a failed join keeps the old one.
+        var key = Identity.CreateNew();
+        var handler = new HttpClientHandler
         {
-            Console.WriteLine("Error: Please provide a server URL.");
-            return;
-        }
-        DaemonSettingsManager.SetServer(args[1]);
-        return;
-    }
-    else if (firstArg == "set-id" || firstArg == "setid")
-    {
-        if (args.Length < 2 || string.IsNullOrWhiteSpace(args[1]))
+            ServerCertificateCustomValidationCallback = (_, cert, _, errors) => Fingerprint.Validate(pin, cert, errors),
+        };
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd($"controlcenter-daemon/{Tunnel.Version}");
+
+        Log.Info($"Enrolling with {server} ...");
+        var body = new JsonObject
         {
-            Console.WriteLine("Error: Please provide a machine ID.");
-            return;
-        }
-        DaemonSettingsManager.SetMachineId(args[1]);
-        return;
-    }
-    else if (firstArg == "set-token" || firstArg == "settoken")
-    {
-        if (args.Length < 2 || string.IsNullOrWhiteSpace(args[1]))
+            ["token"] = token,
+            ["publicKey"] = Identity.PublicKeyB64(key),
+            ["host"] = Telemetry.HostInfo(),
+        };
+        HttpResponseMessage resp;
+        try
         {
-            Console.WriteLine("Error: Please provide an API token.");
-            return;
+            resp = await http.PostAsync($"{server}/api/enroll", new StringContent(body.ToJsonString(), System.Text.Encoding.UTF8, "application/json"));
         }
-        DaemonSettingsManager.SetToken(args[1]);
-        return;
-    }
-    else if (firstArg == "set-pin" || firstArg == "setpin")
-    {
-        if (args.Length < 2 || string.IsNullOrWhiteSpace(args[1]))
+        catch (HttpRequestException ex)
         {
-            Console.WriteLine("Error: Please provide an SSL SHA-256 certificate fingerprint.");
-            return;
+            throw new DaemonException($"Could not reach the panel: {ex.Message}");
         }
-        DaemonSettingsManager.SetCertFingerprint(args[1]);
-        return;
+        var text = await resp.Content.ReadAsStringAsync();
+        if (!resp.IsSuccessStatusCode)
+        {
+            string msg = text;
+            try { msg = JsonNode.Parse(text)?["message"]?.GetValue<string>() ?? JsonNode.Parse(text)?["statusMessage"]?.GetValue<string>() ?? text; } catch { }
+            throw new DaemonException($"Enrollment refused ({(int)resp.StatusCode}): {msg}");
+        }
+        var result = JsonNode.Parse(text)!;
+        var cfg = new DaemonConfig
+        {
+            Server = server,
+            MachineId = result["machineId"]!.GetValue<string>(),
+            Fingerprint = pin,
+            TelemetryIntervalMs = result["telemetryIntervalMs"]?.GetValue<int>() ?? 2000,
+        };
+        Identity.Save(key);
+        ConfigStore.Save(cfg);
+        Log.Ok($"Enrolled as '{result["name"]?.GetValue<string>()}' ({cfg.MachineId}). Config: {Paths.ConfigFile}");
+
+        if (!opts.ContainsKey("no-service") && Paths.IsRoot && Cmd.Has("systemctl"))
+            return ServiceInstaller.Install();
+        Log.Info("Start it with: controlcenter-daemon run");
+        return 0;
     }
-    else if (firstArg == "--install-service" || firstArg == "-i" || firstArg == "install-service" || firstArg == "install")
+
+    private static int Status()
     {
-        ServiceInstaller.Install(cliServer, cliId, cliKey, cliPin);
-        return;
+        var cfg = ConfigStore.Load();
+        if (cfg == null) { Console.WriteLine("Not enrolled. Use `controlcenter-daemon join`."); return 1; }
+        Console.WriteLine($"Panel:        {cfg.Server}");
+        Console.WriteLine($"Machine ID:   {cfg.MachineId}");
+        Console.WriteLine($"TLS pin:      {(string.IsNullOrEmpty(cfg.Fingerprint) ? "system CA store" : cfg.Fingerprint)}");
+        Console.WriteLine($"Identity key: {(File.Exists(Paths.KeyFile) ? Paths.KeyFile : "missing")}");
+        var id = Telemetry.Identity();
+        Console.WriteLine($"SMBIOS UUID:  {id["productUuid"]} ({id["virtualization"]})");
+        return 0;
     }
-    else if (firstArg == "--uninstall-service" || firstArg == "-u" || firstArg == "uninstall-service" || firstArg == "uninstall")
+
+    private static int Leave()
     {
         ServiceInstaller.Uninstall();
-        return;
+        foreach (var f in new[] { Paths.ConfigFile, Paths.KeyFile }) if (File.Exists(f)) File.Delete(f);
+        Log.Ok("Enrollment removed. Remove the node in the panel as well.");
+        return 0;
     }
-    else if (firstArg == "--help" || firstArg == "-h" || firstArg == "help")
+
+    // ---------------- Main loop ----------------
+
+    private static async Task<int> Run()
     {
-        Console.WriteLine("==================================================");
-        Console.WriteLine("  ControlCenter Daemon (Zero-Trust Reverse Client)");
-        Console.WriteLine("==================================================");
-        Console.WriteLine("Usage:");
-        Console.WriteLine("  controlcenter-daemon --address <server_address>");
-        Console.WriteLine();
-        Console.WriteLine("Examples:");
-        Console.WriteLine("  controlcenter-daemon --address 192.168.178.95:3000");
-        Console.WriteLine("  sudo controlcenter-daemon --install-service --address 192.168.178.95:3000");
-        Console.WriteLine();
-        Console.WriteLine("Options:");
-        Console.WriteLine("  -a, -s, --address, --server <addr>  ControlCenter server address");
-        Console.WriteLine("  -i, --install-service               Install and run as background system service");
-        Console.WriteLine("  -u, --uninstall-service             Uninstall background service");
-        Console.WriteLine("      --id <machine_id>               Custom Machine ID (optional, auto-generated)");
-        Console.WriteLine("  -k, --key, --token <key>            Custom Auth token (optional, auto-generated)");
-        Console.WriteLine("      --pin <sha256>                  Pinned SSL Certificate Fingerprint (optional)");
-        Console.WriteLine();
-        return;
-    }
-}
-
-// Automatically resolve server and ensure persistent credentials
-var (serverUrl, machineId, apiKey) = DaemonSettingsManager.EnsureCredentials(
-    cliServer ?? Environment.GetEnvironmentVariable("CONTROL_CENTER_SERVER"),
-    cliId ?? Environment.GetEnvironmentVariable("CONTROL_CENTER_MACHINE_ID"),
-    cliKey ?? Environment.GetEnvironmentVariable("CONTROL_CENTER_API_KEY")
-);
-
-string certPin = (cliPin ?? Environment.GetEnvironmentVariable("CONTROL_CENTER_CERT_PIN") ?? DaemonSettingsManager.Load().CertFingerprint)
-    .Replace(":", "").Trim().ToUpperInvariant();
-
-Console.WriteLine("==================================================");
-Console.WriteLine("  ControlCenter Daemon (Zero-Trust Client)");
-Console.WriteLine("==================================================");
-
-if (string.IsNullOrWhiteSpace(serverUrl))
-{
-    Console.ForegroundColor = ConsoleColor.Yellow;
-    Console.WriteLine("[!] No ControlCenter server address configured.");
-    Console.WriteLine();
-    Console.WriteLine("Quick Start:");
-    Console.WriteLine("  controlcenter-daemon --address <ip_or_domain:port>");
-    Console.WriteLine();
-    Console.WriteLine("Example:");
-    Console.WriteLine("  controlcenter-daemon --address 192.168.178.95:3000");
-    Console.WriteLine();
-    Console.WriteLine("Install as a permanent background service:");
-    Console.WriteLine("  sudo controlcenter-daemon --install-service --address 192.168.178.95:3000");
-    Console.ResetColor();
-    Console.WriteLine("==================================================");
-    return;
-}
-
-// Construct target URI with authentication parameters
-var uriBuilder = new UriBuilder(serverUrl);
-string queryParam = $"machineId={Uri.EscapeDataString(machineId)}";
-if (!string.IsNullOrEmpty(apiKey))
-{
-    queryParam += $"&token={Uri.EscapeDataString(apiKey)}";
-}
-uriBuilder.Query = queryParam;
-Uri targetUri = uriBuilder.Uri;
-
-Console.WriteLine($"  Target Server:     {serverUrl}");
-Console.WriteLine($"  Node Hostname:     {Environment.MachineName}");
-Console.WriteLine($"  Machine ID:        {machineId}");
-Console.WriteLine($"  Token Configured:  {(!string.IsNullOrEmpty(apiKey) ? "Yes (Auto-Generated)" : "No")}");
-Console.WriteLine($"  Certificate Pin:   {(!string.IsNullOrEmpty(certPin) ? certPin : "Auto-Pin (TOFU)")}");
-Console.WriteLine("==================================================");
-
-// Ensure SSH public key authentication & drop-in configs are active
-SshConfigHelper.EnsureSshdConfig();
-
-using var cts = new CancellationTokenSource();
-Console.CancelKeyPress += (s, e) =>
-{
-    e.Cancel = true;
-    cts.Cancel();
-    Console.WriteLine("\n[+] Daemon stopping...");
-};
-
-int backoffSeconds = 2;
-
-// Main resilient connection loop
-while (!cts.IsCancellationRequested)
-{
-    using var ws = new ClientWebSocket();
-    ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
-
-    // TLS Certificate Pinning & Validation
-    ws.Options.RemoteCertificateValidationCallback = (sender, certificate, chain, sslPolicyErrors) =>
-    {
-        if (certificate == null) return false;
-
-        byte[] certHash = certificate.GetCertHash(HashAlgorithmName.SHA256);
-        string presentedFingerprint = Convert.ToHexString(certHash).ToUpperInvariant();
-
-        if (!string.IsNullOrEmpty(certPin))
+        var cfg = ConfigStore.Load();
+        var key = Identity.LoadExisting();
+        if (cfg == null || string.IsNullOrEmpty(cfg.MachineId) || key == null)
         {
-            bool match = string.Equals(presentedFingerprint, certPin, StringComparison.OrdinalIgnoreCase);
-            if (!match)
-            {
-                Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine($"\n[SECURITY ALERT] Server SSL Certificate Fingerprint Mismatch!");
-                Console.WriteLine($"  Expected Pin: {certPin}");
-                Console.WriteLine($"  Received:     {presentedFingerprint}");
-                Console.WriteLine($"  Aborting connection to prevent Man-In-The-Middle attack.");
-                Console.ResetColor();
-            }
-            return match;
+            Log.Error("This node isn't enrolled. Create a join command in the panel (Nodes → Add node) and run it here.");
+            return 1;
         }
 
-        // TOFU (Trust-On-First-Use) Mode: Auto-pin the certificate fingerprint
-        Console.ForegroundColor = ConsoleColor.Cyan;
-        Console.WriteLine($"\n[TOFU PINNING] Automatically pinned server SSL certificate: {presentedFingerprint}");
-        Console.ResetColor();
-        certPin = presentedFingerprint;
-        DaemonSettingsManager.SetCertFingerprint(presentedFingerprint);
-        return true;
-    };
+        Telemetry.Register();
+        Libvirt.Register();
+        Terminal.Register();
+        Services.Register();
+        Storage.Register();
+        Containers.Register();
+        Accounts.Register();
+        Updates.Register();
+        Firewall.Register();
+        Logs.Register();
 
-    try
-    {
-        Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] Connecting to ControlCenter server...");
-        await ws.ConnectAsync(targetUri, cts.Token);
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => cts.Cancel();
 
-        backoffSeconds = 2; // Reset backoff on successful connection
-        Console.ForegroundColor = ConsoleColor.Green;
-        Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] [+] Connected successfully! Telemetry streaming active.");
-        Console.ResetColor();
-
-        // Run send telemetry and receive command loops concurrently
-        var telemetryTask = SendTelemetryLoopAsync(ws, cts.Token);
-        var receiveTask = ReceiveCommandsLoopAsync(ws, cts.Token);
-
-        await Task.WhenAny(telemetryTask, receiveTask);
+        Log.Info($"controlcenter-daemon {Tunnel.Version} → {cfg.Server} as {cfg.MachineId}");
+        int backoff = 2;
+        var rng = new Random();
+        while (!cts.IsCancellationRequested)
+        {
+            try
+            {
+                await using var tunnel = await Tunnel.Connect(cfg, key, cts.Token);
+                backoff = 2;
+                Log.Ok("Connected and authenticated.");
+                int interval = tunnel.ServerConfig.ValueKind == JsonValueKind.Object ? tunnel.ServerConfig.Int("telemetryIntervalMs") ?? cfg.TelemetryIntervalMs : cfg.TelemetryIntervalMs;
+                var pump = PumpTelemetry(tunnel, Math.Clamp(interval, 1000, 60_000));
+                await tunnel.RunAsync();
+                await pump;
+                Log.Warn("Disconnected.");
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                Log.Warn($"Connection failed: {ex.Message}");
+                if (ex.Message.Contains("revoked", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("unknown node", StringComparison.OrdinalIgnoreCase))
+                    backoff = 300;
+            }
+            if (cts.IsCancellationRequested) break;
+            int wait = backoff + rng.Next(0, Math.Max(1, backoff / 2));
+            Log.Info($"Reconnecting in {wait}s");
+            try { await Task.Delay(TimeSpan.FromSeconds(wait), cts.Token); } catch { break; }
+            backoff = Math.Min(60, Math.Max(backoff, backoff * 2));
+        }
+        return 0;
     }
-    catch (OperationCanceledException)
-    {
-        break;
-    }
-    catch (Exception ex)
-    {
-        Console.ForegroundColor = ConsoleColor.Yellow;
-        Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] Connection issue: {ex.Message}");
-        Console.ResetColor();
-    }
 
-    if (!cts.IsCancellationRequested)
-    {
-        Console.WriteLine($"Reconnecting in {backoffSeconds}s...");
-        try { await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), cts.Token); } catch { }
-        backoffSeconds = Math.Min(30, backoffSeconds * 2);
-    }
-}
-
-// Background loop to collect and push system telemetry
-static async Task SendTelemetryLoopAsync(ClientWebSocket ws, CancellationToken ct)
-{
-    while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+    private static async Task PumpTelemetry(Tunnel tunnel, int intervalMs)
     {
         try
         {
-            var telemetry = await SystemCollector.CollectAsync();
-            var payload = new
+            await tunnel.SendJson(new { t = "host", d = Telemetry.HostInfo() });
+            Telemetry.Sample(); // prime the counters so the first real sample has rates
+            long lastVms = 0, lastHost = Environment.TickCount64;
+            while (tunnel.IsOpen)
             {
-                type = "telemetry",
-                data = telemetry
-            };
-
-            string json = JsonSerializer.Serialize(payload, DaemonSerializer.Options);
-            byte[] bytes = Encoding.UTF8.GetBytes(json);
-
-            await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
+                await Task.Delay(intervalMs, tunnel.Token);
+                await tunnel.SendJson(new { t = "telemetry", d = Telemetry.Sample() });
+                if (Libvirt.Available && Environment.TickCount64 - lastVms >= 5000)
+                {
+                    lastVms = Environment.TickCount64;
+                    try { await tunnel.SendJson(new { t = "vms", d = await Libvirt.List() }); }
+                    catch (DaemonException ex) { await tunnel.SendJson(new { t = "vms", d = new JsonArray(), e = ex.Message }); }
+                }
+                if (Environment.TickCount64 - lastHost >= 600_000)
+                {
+                    lastHost = Environment.TickCount64;
+                    await tunnel.SendJson(new { t = "host", d = Telemetry.HostInfo() });
+                }
+            }
         }
-        catch (Exception)
-        {
-            break;
-        }
-
-        await Task.Delay(3000, ct);
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Log.Warn($"Telemetry stopped: {ex.Message}"); }
     }
 }
 
-// Background loop to receive control actions from server
-static async Task ReceiveCommandsLoopAsync(ClientWebSocket ws, CancellationToken ct)
+public static class ServiceInstaller
 {
-    var buffer = new byte[8192];
+    private const string Unit = "/etc/systemd/system/controlcenter-daemon.service";
 
-    while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+    public static int Install()
     {
-        try
-        {
-            var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-            if (result.MessageType == WebSocketMessageType.Close)
-            {
-                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", ct);
-                break;
-            }
+        if (!Paths.IsRoot) throw new DaemonException("Installing the service requires root");
+        if (!Cmd.Has("systemctl")) throw new DaemonException("systemd is required for the service");
+        string exe = Environment.ProcessPath ?? throw new DaemonException("Cannot determine executable path");
+        File.WriteAllText(Unit, $"""
+            [Unit]
+            Description=ControlCenter node daemon
+            Documentation=https://code.weexnes.dev/ControlCenter/ControlCenter.Daemon
+            After=network-online.target libvirtd.service virtqemud.service
+            Wants=network-online.target
 
-            string message = Encoding.UTF8.GetString(buffer, 0, result.Count);
-            using var doc = JsonDocument.Parse(message);
-            var root = doc.RootElement;
+            [Service]
+            Type=simple
+            ExecStart={exe} run
+            Restart=always
+            RestartSec=5
+            User=root
+            LimitNOFILE=65536
+            # The daemon manages VMs, packages, users and services, so it can't be sandboxed tightly.
+            # These still apply: no kernel module loading, protected kernel tunables and logs.
+            ProtectKernelModules=yes
+            ProtectKernelLogs=yes
+            ProtectClock=yes
+            RestrictRealtime=yes
+            LockPersonality=yes
+            UMask=0077
 
-            if (root.TryGetProperty("type", out var typeElem))
-            {
-                string type = typeElem.GetString() ?? "";
-
-                if (type == "setup_ssh")
-                {
-                    string publicKey = root.TryGetProperty("publicKey", out var pk) ? pk.GetString() ?? "" : "";
-                    string keyName = root.TryGetProperty("keyName", out var kn) ? kn.GetString() ?? "" : "default";
-
-                    if (!string.IsNullOrWhiteSpace(publicKey))
-                    {
-                        Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] Received SSH public key '{keyName}' from ControlCenter server.");
-                        ProvisionSshPublicKey(ws, publicKey, ct);
-                    }
-                }
-                else if (type == "ssh_setup_error")
-                {
-                    string errMsg = root.TryGetProperty("message", out var m) ? m.GetString() ?? "" : "";
-                    Console.ForegroundColor = ConsoleColor.Yellow;
-                    Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] [!] SSH SETUP NOTICE: {errMsg}");
-                    Console.ResetColor();
-                }
-                else if (type == "action")
-                {
-                    string action = root.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "";
-                    string actionId = root.TryGetProperty("actionId", out var aid) ? aid.GetString() ?? "" : "";
-
-                    Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] Received remote command: '{action}'");
-                    ExecuteRemoteAction(ws, action, actionId, ct);
-                }
-                else if (type == "ping")
-                {
-                    byte[] pong = Encoding.UTF8.GetBytes("{\"type\":\"pong\"}");
-                    await ws.SendAsync(new ArraySegment<byte>(pong), WebSocketMessageType.Text, true, ct);
-                }
-            }
-        }
-        catch (Exception)
-        {
-            break;
-        }
-    }
-}
-
-static void ProvisionSshPublicKey(ClientWebSocket ws, string publicKey, CancellationToken ct)
-{
-    bool success = false;
-    SshConfigHelper.EnsureSshdConfig();
-
-    string targetUser = SystemCollector.GetActiveUsername();
-    string cleanKey = publicKey.Trim();
-
-    try
-    {
-        var targetSshDirs = new List<(string dir, string user)>();
-
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-        {
-            if (targetUser != "root" && Directory.Exists($"/home/{targetUser}"))
-            {
-                targetSshDirs.Add(($"/home/{targetUser}/.ssh", targetUser));
-            }
-            else
-            {
-                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                if (!string.IsNullOrEmpty(home) && Directory.Exists(home))
-                {
-                    targetSshDirs.Add((Path.Combine(home, ".ssh"), targetUser));
-                }
-            }
-
-            // Also ensure root has it if running as root
-            if (Environment.UserName == "root" && targetUser != "root")
-            {
-                targetSshDirs.Add(("/root/.ssh", "root"));
-            }
-        }
-        else
-        {
-            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            targetSshDirs.Add((Path.Combine(home, ".ssh"), targetUser));
-        }
-
-        foreach (var (sshDir, user) in targetSshDirs)
-        {
-            if (!Directory.Exists(sshDir))
-            {
-                Directory.CreateDirectory(sshDir);
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                {
-                    try { File.SetUnixFileMode(sshDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); } catch { }
-                }
-            }
-
-            string authKeysFile = Path.Combine(sshDir, "authorized_keys");
-            string existing = File.Exists(authKeysFile) ? File.ReadAllText(authKeysFile) : "";
-
-            if (!existing.Contains(cleanKey))
-            {
-                File.AppendAllText(authKeysFile, cleanKey + Environment.NewLine);
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                {
-                    try { File.SetUnixFileMode(authKeysFile, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
-                }
-                Console.ForegroundColor = ConsoleColor.Green;
-                Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] [+] Successfully authorized ControlCenter SSH public key into {authKeysFile} (User: {user})");
-                Console.ResetColor();
-            }
-            else
-            {
-                Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] [i] ControlCenter SSH key is already authorized in {authKeysFile} (User: {user})");
-            }
-
-            // Fix file ownership if running as root for a non-root user directory
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && Environment.UserName == "root" && user != "root")
-            {
-                SshConfigHelper.RunCommand("chown", $"-R {user}:{user} \"{sshDir}\"");
-            }
-        }
-
-        success = true;
-    }
-    catch (Exception ex)
-    {
-        Console.ForegroundColor = ConsoleColor.Red;
-        Console.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] [-] Failed to install SSH authorized_keys: {ex.Message}");
-        Console.ResetColor();
+            [Install]
+            WantedBy=multi-user.target
+            """);
+        Cmd.Run("systemctl", "daemon-reload").GetAwaiter().GetResult();
+        var r = Cmd.Run("systemctl", "enable", "--now", "controlcenter-daemon").GetAwaiter().GetResult();
+        if (!r.Ok) throw new DaemonException($"systemctl enable failed: {r.Err.Trim()}");
+        Cmd.Run("systemctl", "restart", "controlcenter-daemon").GetAwaiter().GetResult();
+        Log.Ok("Service installed and started: systemctl status controlcenter-daemon");
+        return 0;
     }
 
-    try
+    public static int Uninstall()
     {
-        var response = new
-        {
-            type = "ssh_provisioned",
-            success,
-            user = targetUser
-        };
-        string json = JsonSerializer.Serialize(response, DaemonSerializer.Options);
-        byte[] bytes = Encoding.UTF8.GetBytes(json);
-        ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+        if (!File.Exists(Unit)) return 0;
+        if (!Paths.IsRoot) throw new DaemonException("Removing the service requires root");
+        Cmd.Run("systemctl", "disable", "--now", "controlcenter-daemon").GetAwaiter().GetResult();
+        File.Delete(Unit);
+        Cmd.Run("systemctl", "daemon-reload").GetAwaiter().GetResult();
+        Log.Ok("Service removed.");
+        return 0;
     }
-    catch { }
-}
-
-static void ExecuteRemoteAction(ClientWebSocket ws, string action, string actionId, CancellationToken ct)
-{
-    bool success = false;
-    string message = "";
-
-    try
-    {
-        if (action == "restart")
-        {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            {
-                Process.Start("shutdown", "-r now");
-            }
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                Process.Start("shutdown", "/r /t 0");
-            }
-            success = true;
-            message = "System reboot initiated.";
-        }
-        else if (action == "shutdown")
-        {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            {
-                Process.Start("shutdown", "-h now");
-            }
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                Process.Start("shutdown", "/s /t 0");
-            }
-            success = true;
-            message = "System shutdown initiated.";
-        }
-        else
-        {
-            message = $"Unknown action '{action}'";
-        }
-    }
-    catch (Exception ex)
-    {
-        message = $"Execution failed: {ex.Message}";
-    }
-
-    try
-    {
-        var response = new
-        {
-            type = "action_result",
-            actionId,
-            success,
-            message
-        };
-        string json = JsonSerializer.Serialize(response, DaemonSerializer.Options);
-        byte[] bytes = Encoding.UTF8.GetBytes(json);
-        ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-    }
-    catch { }
-}
-
-public static class DaemonSerializer
-{
-    public static readonly JsonSerializerOptions Options = new JsonSerializerOptions
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = false
-    };
 }

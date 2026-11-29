@@ -1,110 +1,85 @@
 # ControlCenter.Daemon
 
-Zero-trust node telemetry and orchestration agent for [ControlCenter](https://code.weexnes.dev/ControlCenter): a lightweight .NET background agent that streams system metrics over encrypted outbound WebSockets.
+The node agent for [ControlCenter](https://code.weexnes.dev/ControlCenter). It runs as root on every
+server you manage, opens one outbound WebSocket to the panel, and serves everything the panel needs
+over it: telemetry, a login shell, VM consoles, libvirt management, services, the journal, storage,
+containers, accounts, updates, firewall and log shipping. No inbound port is opened, no SSH key is
+installed.
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-000000?style=flat-square&labelColor=1f1f1f)](#license)
 [![Platform](https://img.shields.io/badge/platform-Linux-000000?style=flat-square&labelColor=1f1f1f)](#install)
-[![Stack](https://img.shields.io/badge/stack-.NET-000000?style=flat-square&labelColor=1f1f1f)](#build-from-source)
+[![Stack](https://img.shields.io/badge/stack-.NET%2010-000000?style=flat-square&labelColor=1f1f1f)](#build-from-source)
 
-[Repository](https://code.weexnes.dev/ControlCenter/ControlCenter.Daemon) · [ControlCenter web dashboard](https://code.weexnes.dev/ControlCenter)
-
-`ControlCenter.Daemon` is the native client agent running on managed machines. It gathers real-time hardware telemetry
-and keeps a persistent, zero-trust outbound WebSocket (`wss://`) connection to the central ControlCenter web server.
-
-## Features
-
-Because all connections start from the node toward the ControlCenter server:
-
-- **Zero inbound ports required:** nodes behind NAT, firewalls, home routers, or mesh VPNs (Netmaker / Tailscale / WireGuard) connect without port forwarding.
-- **Certificate fingerprint pinning:** supports SHA-256 SSL fingerprint pinning against MITM attacks when talking to self-signed certificates.
-- **Zero-touch auto-enrollment:** registers new nodes in the ControlCenter approval queue automatically.
-
-### Telemetry collected
-
-- **CPU:** total utilization percentage, core count, frequency, model name.
-- **RAM:** used memory, total memory, usage percentage, swap memory.
-- **Disks and storage:** mounted filesystems, filesystem types, used/free/total gigabytes, drive names.
-- **Network:** active network interfaces, interface types, local and VPN IPv4/IPv6 addresses, real-time RX/TX transfer bandwidth.
-- **System information:** hostname, OS platform, kernel version, machine UUID, system uptime in seconds.
-- **Processes:** top CPU- and memory-consuming system processes.
-
-## Install
-
-### One-line installer (Linux / systemd)
+## Install and join
 
 ```bash
-curl -sSL https://code.weexnes.dev/ControlCenter/ControlCenter.Daemon/~raw/master/install.sh | sudo bash
+# 1. Build and install (needs git and the .NET 10 SDK)
+curl -fsSL https://code.weexnes.dev/ControlCenter/ControlCenter.Daemon/~raw/master/install.sh | sudo bash
+
+# 2. Join, with the command the panel shows under Settings → Nodes → Add node
+sudo controlcenter-daemon join https://panel.example:4382 ccj_… --fingerprint 76BEA1…
 ```
 
-### Arch Linux / AUR
+`join` creates the node's key pair, enrolls with the one-time token, writes
+`/etc/controlcenter/daemon.json` and installs `controlcenter-daemon.service`.
 
-```bash
-yay -S controlcenter-daemon
-```
+Arch Linux: `yay -S controlcenter-daemon`.
 
-## Usage
+## Commands
 
-```bash
-# Connect the daemon to a ControlCenter server
-controlcenter-daemon --address 100.64.0.4:4382
+| Command | |
+| --- | --- |
+| `join <url> <token> --fingerprint <sha256> [--no-service] [--force]` | Enroll with a one-time token |
+| `run` | Connect and serve (what the service runs) |
+| `status` | Show enrollment, pin and SMBIOS UUID |
+| `leave` | Remove the enrollment, key and service |
+| `install-service` / `uninstall-service` | Manage the systemd unit |
+| `version` | Print the version |
 
-# Connect with a specific pre-shared authentication token
-controlcenter-daemon --address 100.64.0.4:4382 --token "your_token_here"
+## Security model
 
-# Connect with certificate fingerprint pinning (SHA-256)
-controlcenter-daemon --address 100.64.0.4:4382 --fingerprint "E95CD8594F4BCE1786046E8F1B097F0D1ABD346712873DA1C7E8529CDC5C1991"
+- **Enrollment:** a join token is single use, expires, and is stored hashed on the panel. The daemon
+  sends a freshly generated ECDSA P-256 public key; the private key never leaves
+  `/etc/controlcenter/daemon.key` (0600).
+- **Connecting:** the panel sends a random nonce; the daemon signs
+  `controlcenter-daemon-auth:v2:<nonce>:<machineId>`. No shared secrets travel over the wire.
+- **TLS:** the panel certificate is pinned by SHA-256 fingerprint. Without a pin the certificate must
+  validate against the system CA store. There is no trust-on-first-use. Plain `ws://` is refused
+  except to loopback.
+- **Commands:** every external program runs without a shell, with arguments passed as a list and
+  validated (names may not start with `-`). Passwords for `chpasswd` go over stdin.
+- **Removing a node** in the panel revokes its key; the daemon cannot reconnect without a new token.
 
-# Save persistent configuration options to ~/.controlcenter-daemon.json
-controlcenter-daemon setAddress "100.64.0.4:4382"
-controlcenter-daemon setToken "your_token_here"
-controlcenter-daemon setFingerprint "your_sha256_fingerprint"
+## VM binding
 
-# View current daemon status and collected hardware stats
-controlcenter-daemon status
-```
+The daemon reports `/sys/class/dmi/id/product_uuid`. libvirt gives every guest its domain UUID as the
+SMBIOS system UUID, so a daemon running inside a VM managed by another node is matched to that VM
+automatically (MAC addresses are the fallback, and the panel can bind manually).
 
-### systemd service
+## Protocol
 
-When installed as a service (`controlcenter-daemon.service`):
+One WebSocket to `/ws/daemon`.
 
-```ini
-[Unit]
-Description=ControlCenter Daemon Agent
-After=network.target network-online.target
-Wants=network-online.target
+- Text frames are JSON: `hello`, `auth`, `ready`, `req`/`res` (RPC), `open`/`opened`/`close`
+  (streams), `telemetry` (every 2 s), `vms` (every 5 s), `host`, `ping`/`pong`, plus per-stream
+  controls such as `resize`, `finish` and `progress`.
+- Binary frames carry stream data: a 4-byte big-endian stream id followed by the payload. Panel
+  streams use ids below `0x80000000`; the daemon's own (log uploads) start there.
 
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/controlcenter-daemon --address 100.64.0.4:4382
-Restart=always
-RestartSec=5
-User=root
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Manage the service:
-
-```bash
-sudo systemctl enable --now controlcenter-daemon
-sudo systemctl status controlcenter-daemon
-journalctl -u controlcenter-daemon -f
-```
+Streams: `pty`, `exec`, `serial`, `vnc`, `journal.follow`, `ctr.logs.follow`, `ctr.pull`,
+`updates.apply`, `vol.upload`, `vol.download`, and daemon-initiated `logfile`.
 
 ## Build from source
 
-Prerequisites: .NET SDK.
-
 ```bash
-# Build the standalone binary
 dotnet publish -c Release -r linux-x64 --self-contained false -o ./publish
-
-# Install the binary to /usr/local/bin
-sudo cp ./publish/ControlCenter.Daemon /usr/local/bin/controlcenter-daemon
-sudo chmod +x /usr/local/bin/controlcenter-daemon
+sudo cp -r ./publish /opt/controlcenter-daemon
+sudo ln -sf /opt/controlcenter-daemon/ControlCenter.Daemon /usr/local/bin/controlcenter-daemon
 ```
+
+Linux is the supported platform. The Windows build in CI still compiles but most modules are Linux
+only.
 
 ## License
 
-GPL-3.0 License.
+GPL-3.0.
