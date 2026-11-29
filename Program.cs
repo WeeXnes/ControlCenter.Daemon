@@ -266,11 +266,17 @@ public static class Program
 public static class ServiceInstaller
 {
     private const string Unit = "/etc/systemd/system/controlcenter-daemon.service";
+    private const string PackagedUnit = "/usr/lib/systemd/system/controlcenter-daemon.service";
 
     public static int Install()
     {
         if (!Paths.IsRoot) throw new DaemonException("Installing the service requires root");
         if (!Cmd.Has("systemctl")) throw new DaemonException("systemd is required for the service");
+        if (File.Exists(PackagedUnit))
+        {
+            // Installed from a package (AUR): use its unit instead of writing a second one.
+            return EnableAndStart();
+        }
         string exe = Environment.ProcessPath ?? throw new DaemonException("Cannot determine executable path");
         File.WriteAllText(Unit, $"""
             [Unit]
@@ -298,6 +304,11 @@ public static class ServiceInstaller
             [Install]
             WantedBy=multi-user.target
             """);
+        return EnableAndStart();
+    }
+
+    private static int EnableAndStart()
+    {
         Cmd.Run("systemctl", "daemon-reload").GetAwaiter().GetResult();
         var r = Cmd.Run("systemctl", "enable", "--now", "controlcenter-daemon").GetAwaiter().GetResult();
         if (!r.Ok) throw new DaemonException($"systemctl enable failed: {r.Err.Trim()}");
@@ -308,10 +319,10 @@ public static class ServiceInstaller
 
     public static int Uninstall()
     {
-        if (!File.Exists(Unit)) return 0;
+        if (!File.Exists(Unit) && !File.Exists(PackagedUnit)) return 0;
         if (!Paths.IsRoot) throw new DaemonException("Removing the service requires root");
         Cmd.Run("systemctl", "disable", "--now", "controlcenter-daemon").GetAwaiter().GetResult();
-        File.Delete(Unit);
+        if (File.Exists(Unit)) File.Delete(Unit);
         Cmd.Run("systemctl", "daemon-reload").GetAwaiter().GetResult();
         Log.Ok("Service removed.");
         return 0;

@@ -147,12 +147,15 @@ jobs:
 
         version=@tag@
 
+        # packaging/aur in this repo is the source of truth for the AUR files.
+        cp packaging/aur/* "$repo_dir/"
         sed -i "s/^pkgver=.*/pkgver=${version}/" "$repo_dir/PKGBUILD"
+        sed -i "s/^pkgrel=.*/pkgrel=1/" "$repo_dir/PKGBUILD"
 
         (
           cd "$repo_dir" || exit 1
           makepkg --printsrcinfo > .SRCINFO
-          git add PKGBUILD .SRCINFO
+          git add -A
           git commit -m "Automatically updated version to ${version}"
           git push
         )
