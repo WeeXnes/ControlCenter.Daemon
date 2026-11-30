@@ -120,6 +120,8 @@ public static class Telemetry
         ["smart"] = Cmd.Has("smartctl"),
         ["packageManager"] = Updates.DetectManager() ?? "",
         ["firewall"] = Firewall.DetectBackend() ?? "",
+        ["ufw"] = Cmd.Has("ufw"),
+        ["caddy"] = Cmd.Has("caddy"),
         ["pty"] = OperatingSystem.IsLinux() && Cmd.Has("setsid"),
         ["root"] = Paths.IsRoot,
     };
