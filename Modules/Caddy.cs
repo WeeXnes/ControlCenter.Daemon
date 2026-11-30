@@ -38,7 +38,7 @@ public static partial class Caddy
             var action = p.Req("action");
             if (action is not ("reload" or "restart" or "start" or "stop")) throw new DaemonException("Unknown action");
             var inst = await Detect();
-            if (action == "reload") (await Reload(inst, inst.ConfigPath)).EnsureOk("reload");
+            if (action == "reload") (await Reload(inst, inst.ConfigPath, force: true)).EnsureOk("reload");
             else (await Cmd.Run("systemctl", [action, inst.Unit], 60_000)).EnsureOk($"systemctl {action} {inst.Unit}");
             return null;
         });
@@ -110,17 +110,25 @@ public static partial class Caddy
     {
         var inst = await Detect();
         if (!inst.Running) return;
-        (await Reload(inst, inst.ConfigPath)).EnsureOk("caddy reload");
+        (await Reload(inst, inst.ConfigPath, force: true)).EnsureOk("caddy reload");
     }
 
     public static async Task<string> ConfigPath() => (await Detect()).ConfigPath;
 
-    /// <summary>Reloads through systemd when the unit supports it, else via Caddy's admin API.</summary>
-    private static async Task<CmdResult> Reload(Instance inst, string configPath)
+    /// <summary>
+    /// Reloads Caddy. With force, the admin API is tried first with --force: reloading an unchanged
+    /// Caddyfile is otherwise a no-op, and renewed certificate files would not be re-read.
+    /// </summary>
+    private static async Task<CmdResult> Reload(Instance inst, string configPath, bool force = false)
     {
+        if (force)
+        {
+            var forced = await Cmd.Run(inst.Exe, ["reload", "--config", configPath, "--adapter", "caddyfile", "--force"], 90_000);
+            if (forced.Ok) return forced;
+        }
         var r = await Cmd.Run("systemctl", ["reload", inst.Unit], 90_000);
         if (r.Ok) return r;
-        var api = await Cmd.Run(inst.Exe, ["reload", "--config", configPath, "--adapter", "caddyfile"], 90_000);
+        var api = await Cmd.Run(inst.Exe, ["reload", "--config", configPath, "--adapter", "caddyfile", "--force"], 90_000);
         return api.Ok ? api : new CmdResult(api.Code, api.Out, r.Err + "\n" + api.Err);
     }
 
