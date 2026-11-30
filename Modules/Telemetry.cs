@@ -121,7 +121,7 @@ public static class Telemetry
         ["packageManager"] = Updates.DetectManager() ?? "",
         ["firewall"] = Firewall.DetectBackend() ?? "",
         ["ufw"] = Cmd.Has("ufw"),
-        ["caddy"] = Cmd.Has("caddy"),
+        ["caddy"] = Cmd.Has("caddy") || Caddy.Detect().GetAwaiter().GetResult().Running,
         ["pty"] = OperatingSystem.IsLinux() && Cmd.Has("setsid"),
         ["root"] = Paths.IsRoot,
     };

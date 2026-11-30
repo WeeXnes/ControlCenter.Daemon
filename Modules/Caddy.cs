@@ -37,7 +37,9 @@ public static partial class Caddy
         {
             var action = p.Req("action");
             if (action is not ("reload" or "restart" or "start" or "stop")) throw new DaemonException("Unknown action");
-            (await Cmd.Run("systemctl", [action, "caddy"], 60_000)).EnsureOk($"systemctl {action} caddy");
+            var inst = await Detect();
+            if (action == "reload") (await Reload(inst, inst.ConfigPath)).EnsureOk("reload");
+            else (await Cmd.Run("systemctl", [action, inst.Unit], 60_000)).EnsureOk($"systemctl {action} {inst.Unit}");
             return null;
         });
         Registry.Add("caddy.logs", _ => Task.FromResult<object?>(LogFiles()));
@@ -49,25 +51,89 @@ public static partial class Caddy
     [GeneratedRegex(@"^Caddyfile\.\d{8}-\d{6}(-\w+)?$")]
     private static partial Regex BackupNameRx();
 
-    /// <summary>The config path from the caddy unit's ExecStart (--config), default /etc/caddy/Caddyfile.</summary>
-    public static async Task<string> ConfigPath()
+    public sealed record Instance(int Pid, string Exe, string Unit, string ConfigPath, bool Running);
+
+    /// <summary>
+    /// Finds the Caddy that is actually running: its binary (custom builds with plugins like
+    /// caddy-l4 often live outside PATH), its systemd unit (not always "caddy.service") and the
+    /// --config it was started with. Falls back to the caddy unit and binary on PATH.
+    /// </summary>
+    public static async Task<Instance> Detect()
     {
-        var r = await Cmd.Run("systemctl", ["show", "caddy", "-p", "ExecStart", "--value"], 10_000);
-        var m = Regex.Match(r.Out, @"--config\s+(\S+)");
-        return m.Success ? m.Groups[1].Value.Trim(';') : "/etc/caddy/Caddyfile";
+        foreach (var dir in Directory.EnumerateDirectories("/proc"))
+        {
+            if (!int.TryParse(Path.GetFileName(dir), out var pid)) continue;
+            string comm;
+            try { comm = File.ReadAllText(Path.Combine(dir, "comm")).Trim(); } catch { continue; }
+            if (!comm.StartsWith("caddy")) continue;
+            string exe;
+            try { exe = new FileInfo(Path.Combine(dir, "exe")).LinkTarget ?? ""; } catch { continue; }
+            if (exe.EndsWith(" (deleted)")) exe = exe[..^10];
+            if (!Path.GetFileName(exe).StartsWith("caddy")) continue;
+            string[] argv;
+            try { argv = File.ReadAllText(Path.Combine(dir, "cmdline")).Split('\0', StringSplitOptions.RemoveEmptyEntries); } catch { continue; }
+            if (!argv.Contains("run") && !argv.Contains("start")) continue; // skip `caddy validate` etc.
+            string? cfg = null;
+            for (int i = 0; i < argv.Length - 1; i++) if (argv[i] == "--config") cfg = argv[i + 1];
+            foreach (var a in argv) if (a.StartsWith("--config=")) cfg = a[9..];
+            if (cfg != null && !cfg.StartsWith('/'))
+            {
+                try { cfg = Path.Combine(new FileInfo(Path.Combine(dir, "cwd")).LinkTarget ?? "/", cfg); } catch { }
+            }
+            string unit = "";
+            try
+            {
+                foreach (var line in File.ReadLines(Path.Combine(dir, "cgroup")))
+                {
+                    var seg = line.Split('/').LastOrDefault() ?? "";
+                    if (seg.EndsWith(".service")) { unit = seg; break; }
+                }
+            }
+            catch { }
+            if (cfg == null && unit != "")
+            {
+                var r = await Cmd.Run("systemctl", ["show", unit, "-p", "ExecStart", "--value"], 10_000);
+                var m = Regex.Match(r.Out, @"--config[ =](\S+)");
+                if (m.Success) cfg = m.Groups[1].Value.Trim(';');
+            }
+            return new Instance(pid, exe, unit == "" ? "caddy.service" : unit, cfg ?? "/etc/caddy/Caddyfile", true);
+        }
+        var show = await Cmd.Run("systemctl", ["show", "caddy", "-p", "ExecStart", "--value"], 10_000);
+        var mm = Regex.Match(show.Out, @"path=(\S+)");
+        var cm = Regex.Match(show.Out, @"--config[ =](\S+)");
+        var exePath = mm.Success && File.Exists(mm.Groups[1].Value) ? mm.Groups[1].Value : Cmd.Which("caddy") ?? "caddy";
+        return new Instance(0, exePath, "caddy.service", cm.Success ? cm.Groups[1].Value.Trim(';') : "/etc/caddy/Caddyfile", false);
+    }
+
+    public static async Task<string> ConfigPath() => (await Detect()).ConfigPath;
+
+    /// <summary>Reloads through systemd when the unit supports it, else via Caddy's admin API.</summary>
+    private static async Task<CmdResult> Reload(Instance inst, string configPath)
+    {
+        var r = await Cmd.Run("systemctl", ["reload", inst.Unit], 90_000);
+        if (r.Ok) return r;
+        var api = await Cmd.Run(inst.Exe, ["reload", "--config", configPath, "--adapter", "caddyfile"], 90_000);
+        return api.Ok ? api : new CmdResult(api.Code, api.Out, r.Err + "\n" + api.Err);
     }
 
     private static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..32].ToLowerInvariant();
 
     private static async Task<object?> Status()
     {
-        var o = new JsonObject { ["installed"] = Cmd.Has("caddy") };
-        if (!Cmd.Has("caddy")) return o;
-        o["version"] = (await Cmd.Run("caddy", ["version"], 10_000)).Out.Trim();
-        o["active"] = (await Cmd.Run("systemctl", ["is-active", "caddy"], 10_000)).Out.Trim();
-        o["enabled"] = (await Cmd.Run("systemctl", ["is-enabled", "caddy"], 10_000)).Out.Trim();
-        o["configPath"] = await ConfigPath();
-        var mods = await Cmd.Run("caddy", ["list-modules"], 15_000);
+        var inst = await Detect();
+        var o = new JsonObject { ["installed"] = inst.Running || File.Exists(inst.Exe) || Cmd.Has("caddy") };
+        if (!o["installed"]!.GetValue<bool>()) return o;
+        var unitState = (await Cmd.Run("systemctl", ["is-active", inst.Unit], 10_000)).Out.Trim();
+        o["active"] = inst.Running ? "active" : unitState;
+        o["running"] = inst.Running;
+        o["pid"] = inst.Pid;
+        o["unit"] = inst.Unit;
+        o["unitState"] = unitState;
+        o["enabled"] = (await Cmd.Run("systemctl", ["is-enabled", inst.Unit], 10_000)).Out.Trim();
+        o["binary"] = inst.Exe;
+        o["version"] = (await Cmd.Run(inst.Exe, ["version"], 10_000)).Out.Trim();
+        o["configPath"] = inst.ConfigPath;
+        var mods = await Cmd.Run(inst.Exe, ["list-modules"], 15_000);
         o["layer4"] = mods.Out.Contains("layer4");
         return o;
     }
@@ -83,12 +149,13 @@ public static partial class Caddy
     /// <summary>Writes to a temp file next to the real one so relative imports resolve the same way.</summary>
     private static async Task<(bool ok, string output)> ValidateText(string text)
     {
-        var path = await ConfigPath();
+        var inst = await Detect();
+        var path = inst.ConfigPath;
         var tmp = Path.Combine(Path.GetDirectoryName(path)!, $".Caddyfile.cc-validate-{Guid.NewGuid():N}");
         try
         {
             await File.WriteAllTextAsync(tmp, text);
-            var r = await Cmd.Run("caddy", ["validate", "--config", tmp, "--adapter", "caddyfile"], 60_000);
+            var r = await Cmd.Run(inst.Exe, ["validate", "--config", tmp, "--adapter", "caddyfile"], 60_000);
             var output = (r.Err + r.Out).Replace(tmp, Path.GetFileName(path));
             return (r.Ok, output.Trim());
         }
@@ -108,7 +175,7 @@ public static partial class Caddy
         try
         {
             await File.WriteAllTextAsync(tmp, text);
-            var r = await Cmd.Run("caddy", ["fmt", tmp], 20_000);
+            var r = await Cmd.Run((await Detect()).Exe, ["fmt", tmp], 20_000);
             r.EnsureOk("caddy fmt");
             return r.Out;
         }
@@ -126,7 +193,8 @@ public static partial class Caddy
     private static async Task<object?> Save(string text, string? expectedHash, bool reload)
     {
         if (text.Length > 2_000_000) throw new DaemonException("Config too large");
-        var path = await ConfigPath();
+        var inst = await Detect();
+        var path = inst.ConfigPath;
         var current = File.Exists(path) ? await File.ReadAllTextAsync(path) : "";
         if (!string.IsNullOrEmpty(expectedHash) && Hash(current) != expectedHash)
             throw new DaemonException("The Caddyfile changed on the server since you opened it. Reload it and apply your change again.");
@@ -143,13 +211,13 @@ public static partial class Caddy
         string reloadOutput = "";
         if (reload)
         {
-            var r = await Cmd.Run("systemctl", ["reload", "caddy"], 90_000);
+            var r = await Reload(inst, path);
             if (!r.Ok)
             {
                 // Roll back so a bad reload never leaves the server without a working config.
                 await WriteKeepingOwner(path, current);
-                await Cmd.Run("systemctl", ["reload", "caddy"], 90_000);
-                var journal = await Cmd.Run("journalctl", ["-u", "caddy", "-n", "15", "--no-pager", "-o", "cat"], 10_000);
+                await Reload(inst, path);
+                var journal = await Cmd.Run("journalctl", ["-u", inst.Unit, "-n", "15", "--no-pager", "-o", "cat"], 10_000);
                 throw new DaemonException("Reload failed, the previous config was restored:\n" + Tidy(r.Err + "\n" + journal.Out));
             }
             reloadOutput = r.Out.Trim();
