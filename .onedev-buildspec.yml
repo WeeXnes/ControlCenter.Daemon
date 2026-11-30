@@ -29,6 +29,8 @@ jobs:
                     -p:EnableCompressionInSingleFile=true \
                     -o ./output_linux
         (cd ./output_linux && tar -czvf ../release/ControlCenter.Daemon_Linux_x64.tar.gz .)
+        echo "Building the .deb package..."
+        sh packaging/deb/build-deb.sh ./output_linux "$(grep -oP '<Version>\K[^<]+' ControlCenter.Daemon.csproj)" ./release
     runAs: 0:0
     useTTY: true
     condition: SUCCESSFUL

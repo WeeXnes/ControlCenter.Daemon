@@ -61,6 +61,7 @@ public static partial class Libvirt
         Registry.Add("virt.osList", async _ => await OsList());
         Registry.Add("virt.isos", async _ => await IsoCandidates());
         RegisterStorage();
+        RegisterPinning();
 
         Registry.Stream("vnc", OpenVnc);
         Registry.Stream("serial", OpenSerial);
@@ -200,6 +201,7 @@ public static partial class Libvirt
             ["arch"] = (string?)os?.Element("type")?.Attribute("arch"),
             ["osId"] = OsinfoId(d),
             ["graphics"] = new JsonArray(graphics),
+            ["pinning"] = PinningOf(d),
             ["macs"] = new JsonArray(Nics(d).Select(n => (JsonNode?)n["mac"]!.DeepClone()).ToArray()),
             ["ips"] = CachedIps(name, uuid, state == "running"),
         };
