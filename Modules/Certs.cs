@@ -411,12 +411,6 @@ public static partial class Certs
         return result;
     }
 
-    /// <summary>Optional CA switch, e.g. from ZeroSSL to Let's Encrypt (`--renew --server letsencrypt --force`).</summary>
-    private static void AddServer(List<string> args, JsonElement p)
-    {
-        if (p.Str("server") is "letsencrypt" or "zerossl" or "buypass" or "google") args.AddRange(["--server", p.Str("server")!]);
-    }
-
     /// <summary>Runs acme.sh as the user who owns that acme.sh home, streaming its output.</summary>
     private static Task<IStreamHandler> OpenAcme(Tunnel tunnel, uint sid, JsonElement p)
     {
@@ -445,7 +439,6 @@ public static partial class Certs
                 var conf = Path.Combine(home, ecc ? $"{domains[0]}_ecc" : domains[0], $"{domains[0]}.conf");
                 if (File.Exists(conf) && ReadConf(conf).GetValueOrDefault("Le_Webroot") == "dns")
                     args.Add("--yes-I-know-dns-manual-mode-enough-go-ahead-please");
-                AddServer(args, p);
                 break;
             }
             case "issue":
@@ -473,7 +466,6 @@ public static partial class Certs
                 // verifies. With it, acme.sh reuses the pending authorizations (the same TXT values).
                 args.AddRange(["--renew", "-d", domains[0], "--force", "--yes-I-know-dns-manual-mode-enough-go-ahead-please"]);
                 if (ecc) args.Add("--ecc");
-                AddServer(args, p);
                 break;
             default: throw new DaemonException("Unknown acme.sh action");
         }
