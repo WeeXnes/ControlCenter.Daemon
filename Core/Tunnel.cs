@@ -46,7 +46,7 @@ public static class Registry
 /// </summary>
 public sealed class Tunnel : IAsyncDisposable
 {
-    public const string Version = "2.5.4";
+    public const string Version = "2.5.5";
     private const int MaxMessageBytes = 64 * 1024 * 1024;
 
     private readonly ClientWebSocket _ws;

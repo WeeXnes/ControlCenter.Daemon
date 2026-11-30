@@ -28,6 +28,7 @@ public static partial class Certs
         Registry.Add("certs.deploy.remove", async p => { await RemoveDeploy(p.Req("id")); return null; });
         Registry.Add("certs.deploy.run", async p => await RunDeploy(p.Req("id"), force: true));
         Registry.Stream("certs.acme", OpenAcme);
+        Registry.Add("certs.dnsTxt", async p => await DnsTxt(p.Req("name")));
         _ = Task.Run(DeployLoop);
     }
 
@@ -381,6 +382,34 @@ public static partial class Certs
 
     [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]{0,63}$")]
     private static partial Regex EnvRx();
+
+    private static readonly HttpClient Doh = new() { Timeout = TimeSpan.FromSeconds(8) };
+
+    /// <summary>
+    /// TXT records as public resolvers see them (DNS-over-HTTPS at Cloudflare and Google), so a
+    /// manual DNS challenge is only submitted once the CA will find the records.
+    /// </summary>
+    private static async Task<object?> DnsTxt(string name)
+    {
+        if (!Regex.IsMatch(name, @"^_acme-challenge\.[a-zA-Z0-9.-]{3,250}$")) throw new DaemonException("Only _acme-challenge names can be checked");
+        var result = new JsonObject();
+        foreach (var (label, url) in new[] { ("cloudflare", "https://cloudflare-dns.com/dns-query"), ("google", "https://dns.google/resolve") })
+        {
+            var values = new JsonArray();
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{url}?name={Uri.EscapeDataString(name)}&type=TXT");
+                req.Headers.Accept.ParseAdd("application/dns-json");
+                using var resp = await Doh.SendAsync(req);
+                var j = JsonNode.Parse(await resp.Content.ReadAsStringAsync());
+                foreach (var a in j?["Answer"]?.AsArray() ?? [])
+                    if (a?["type"]?.GetValue<int>() == 16) values.Add(a["data"]!.GetValue<string>().Replace("\"", "").Trim());
+            }
+            catch (Exception ex) { result[label + "Error"] = ex.Message; }
+            result[label] = values;
+        }
+        return result;
+    }
 
     /// <summary>Optional CA switch, e.g. from ZeroSSL to Let's Encrypt (`--renew --server letsencrypt --force`).</summary>
     private static void AddServer(List<string> args, JsonElement p)
