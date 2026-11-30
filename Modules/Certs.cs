@@ -432,8 +432,10 @@ public static partial class Certs
                 break;
             }
             case "finish-manual":
-                // Second step of manual DNS mode, after the TXT records exist.
-                args.AddRange(["--renew", "-d", domains[0], "--yes-I-know-dns-manual-mode-enough-go-ahead-please"]);
+                // Second step of manual DNS mode, after the TXT records exist. --force is required:
+                // step 1 already moved the next-renewal date, so without it acme.sh skips and never
+                // verifies. With it, acme.sh reuses the pending authorizations (the same TXT values).
+                args.AddRange(["--renew", "-d", domains[0], "--force", "--yes-I-know-dns-manual-mode-enough-go-ahead-please"]);
                 if (ecc) args.Add("--ecc");
                 break;
             default: throw new DaemonException("Unknown acme.sh action");
