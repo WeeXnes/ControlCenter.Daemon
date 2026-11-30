@@ -401,10 +401,17 @@ public static partial class Certs
         switch (p.Req("action"))
         {
             case "renew":
+            {
                 args.AddRange(["--renew", "-d", domains[0]]);
                 if (ecc) args.Add("--ecc");
                 if (p.Bool("force")) args.Add("--force");
+                // Manual DNS certificates refuse to renew without this acknowledgement. Step 1
+                // prints the TXT records and exits non-zero on purpose; "finish-manual" verifies.
+                var conf = Path.Combine(home, ecc ? $"{domains[0]}_ecc" : domains[0], $"{domains[0]}.conf");
+                if (File.Exists(conf) && ReadConf(conf).GetValueOrDefault("Le_Webroot") == "dns")
+                    args.Add("--yes-I-know-dns-manual-mode-enough-go-ahead-please");
                 break;
+            }
             case "issue":
             {
                 if (domains.Count == 0) throw new DaemonException("Add at least one domain");
