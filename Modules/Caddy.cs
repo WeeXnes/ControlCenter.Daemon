@@ -105,6 +105,14 @@ public static partial class Caddy
         return new Instance(0, exePath, "caddy.service", cm.Success ? cm.Groups[1].Value.Trim(';') : "/etc/caddy/Caddyfile", false);
     }
 
+    /// <summary>Reloads the running Caddy (used after certificate deploys). No-op when Caddy isn't running.</summary>
+    public static async Task ReloadRunning()
+    {
+        var inst = await Detect();
+        if (!inst.Running) return;
+        (await Reload(inst, inst.ConfigPath)).EnsureOk("caddy reload");
+    }
+
     public static async Task<string> ConfigPath() => (await Detect()).ConfigPath;
 
     /// <summary>Reloads through systemd when the unit supports it, else via Caddy's admin API.</summary>

@@ -249,6 +249,7 @@ public static class Program
         Firewall.Register();
         Logs.Register();
         Caddy.Register();
+        Certs.Register();
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
